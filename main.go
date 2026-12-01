@@ -113,7 +113,12 @@ func runPeer(ctx context.Context, args []string, seed bool) error {
 	fs := flag.NewFlagSet(name, flag.ExitOnError)
 	cfg := peer.Config{Seed: seed}
 
-	manifestPath := fs.String("manifest", "", "manifesto do arquivo (obrigatório)")
+	manifestPath := fs.String("manifest", "", "manifesto do arquivo (seed: gerado a partir de -file se omitido; "+
+		"get: baixado do tracker se omitido)")
+	infoHash := ""
+	if !seed {
+		fs.StringVar(&infoHash, "infohash", "", "com mais de um arquivo no tracker, qual baixar (sem -manifest)")
+	}
 	if seed {
 		fs.StringVar(&cfg.DataPath, "file", "", "arquivo completo a compartilhar (obrigatório)")
 	} else {
@@ -121,8 +126,9 @@ func runPeer(ctx context.Context, args []string, seed bool) error {
 	}
 	fs.StringVar(&cfg.ID, "id", "", "nome do peer nos logs e no tracker (padrão: aleatório)")
 	fs.StringVar(&cfg.TrackerURL, "tracker", "http://127.0.0.1:8000", "URL do tracker")
-	fs.StringVar(&cfg.ListenAddr, "listen", "127.0.0.1:0", "ip:porta para aceitar conexões (o ip é anunciado ao tracker se -advertise não for informado)")
-	fs.StringVar(&cfg.AdvertiseAddr, "advertise", "", "ip:porta anunciado ao tracker (útil quando -listen usa 0.0.0.0 ou :porta)")
+	fs.StringVar(&cfg.ListenAddr, "listen", ":0", "ip:porta para aceitar conexões (padrão: todas as interfaces, porta livre; "+
+		"o ip anunciado ao tracker é descoberto sozinho)")
+	fs.StringVar(&cfg.AdvertiseAddr, "advertise", "", "ip:porta anunciado ao tracker, se a descoberta automática errar")
 	fs.Float64Var(&cfg.Corrupt, "corrupt", 0, "probabilidade [0, 1] de corromper cada bloco enviado (simula par malicioso)")
 	fs.Int64Var(&cfg.UpLimit, "up-limit", 0, "limite global de upload em bytes/s (0 = ilimitado)")
 	leaveAfter := fs.Float64("leave-after", 0, "sair depois de enviar X vezes o tamanho do arquivo (0 = nunca)")
@@ -136,9 +142,12 @@ func runPeer(ctx context.Context, args []string, seed bool) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *manifestPath == "" || cfg.DataPath == "" {
+	if cfg.DataPath == "" {
 		fs.Usage()
-		return errors.New("-manifest e o arquivo de dados são obrigatórios")
+		if seed {
+			return errors.New("-file é obrigatório")
+		}
+		return errors.New("-out é obrigatório")
 	}
 	if math.IsNaN(cfg.Corrupt) || math.IsInf(cfg.Corrupt, 0) || cfg.Corrupt < 0 || cfg.Corrupt > 1 {
 		return fmt.Errorf("-corrupt deve estar entre 0 e 1 (recebido %v)", cfg.Corrupt)
@@ -153,7 +162,7 @@ func runPeer(ctx context.Context, args []string, seed bool) error {
 		return fmt.Errorf("-down-limit não pode ser negativo (recebido %d)", cfg.DownLimit)
 	}
 
-	m, err := manifest.Load(*manifestPath)
+	m, err := loadManifest(ctx, *manifestPath, infoHash, cfg, seed)
 	if err != nil {
 		return err
 	}
@@ -164,4 +173,38 @@ func runPeer(ctx context.Context, args []string, seed bool) error {
 		return err
 	}
 	return n.Run(ctx)
+}
+
+// loadManifest obtém o manifesto: do arquivo, se -manifest foi informado; senão
+// a semente o calcula a partir do próprio arquivo, e quem baixa o pede ao
+// tracker (a semente publica o dela lá). Assim nenhuma máquina precisa receber
+// uma cópia do .json, e todos ficam com exatamente o mesmo manifesto.
+func loadManifest(ctx context.Context, path, infoHash string, cfg peer.Config, seed bool) (*manifest.Manifest, error) {
+	if path != "" {
+		return manifest.Load(path)
+	}
+	if seed {
+		log.Printf("calculando o manifesto de %s (SHA-256 de cada bloco)...", cfg.DataPath)
+		return manifest.Create(cfg.DataPath, manifest.DefaultPieceSize)
+	}
+	for tentativa := 1; ; tentativa++ {
+		m, err := tracker.FetchManifest(ctx, cfg.TrackerURL, infoHash)
+		if err == nil {
+			ih := m.InfoHash()
+			log.Printf("manifesto de %s recebido do tracker (%d blocos, enxame %x)", m.Name, m.NumPieces(), ih[:6])
+			if err := m.Save(cfg.DataPath + ".manifest.json"); err != nil {
+				log.Printf("não consegui guardar uma cópia do manifesto: %v", err)
+			}
+			return m, nil
+		}
+		if tentativa >= 30 || ctx.Err() != nil {
+			return nil, fmt.Errorf("não consegui o manifesto no tracker %s: %w", cfg.TrackerURL, err)
+		}
+		log.Printf("esperando o manifesto no tracker (%v)", err)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
 }
