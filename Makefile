@@ -25,7 +25,16 @@ TRACKER_ADDR ?= $(HOST_IP):8000
 TRACKER_URL  ?= http://$(TRACKER_ADDR)
 TIMEOUT_SEC  ?= 180
 
-.PHONY: help build prepare demo demo-cs demo-p2p report compare demo-corrupt demo-leave demo-picker swarms clean
+# Teste em várias máquinas (rede do laboratório): veja os alvos rede-*.
+TRACKER_IP   ?=
+TRACKER_PORT ?= 8000
+SEED_PORT    ?= 7001
+PEER_PORT    ?= 7000
+REDE_DIR     ?= rede_out
+REDE_UP      ?= 0
+PEER_ID      ?=
+
+.PHONY: help build prepare demo demo-cs demo-p2p report compare demo-corrupt demo-leave demo-picker rede-build rede-tracker rede-seed rede-get swarms clean
 
 help:
 	@printf '%s\n' \
@@ -41,6 +50,9 @@ help:
 		"  make demo-picker   Compara rarest-first e sequencial: quanto do arquivo sobra quando a semente sai" \
 		"  make build         Roda go vet e compila $(BIN) com detector de race (-race)" \
 		"  make prepare       Gera arquivo aleatório ($(SIZE_MB) MiB) e manifesto SHA-256" \
+		"  make rede-tracker  [máquina A] Tracker aceitando conexões de outras máquinas" \
+		"  make rede-seed     [máquina A] Semente; publica o manifesto no tracker" \
+		"  make rede-get TRACKER_IP=<ip de A>  [outra máquina] Baixa pela rede e confere o SHA-256" \
 		"  make swarms        Consulta os enxames ativos no tracker em $(TRACKER_URL)/swarms" \
 		"  make clean         Remove $(DEMO_DIR)/ e o binário $(BIN)" \
 		"" \
@@ -627,6 +639,77 @@ demo: compare demo-corrupt demo-leave demo-picker
 	echo " DEMONSTRAÇÃO COMPLETA FINALIZADA COM SUCESSO!"
 	echo " Logs e JSONs salvos em: $(DEMO_DIR)/"
 	echo "========================================================================"
+
+rede-build:
+	@set -euo pipefail
+	echo "==> Compilando $(BIN) (sem -race, para rodar em qualquer Linux)..."
+	go build -o "$(BIN)" .
+
+rede-tracker: rede-build
+	@set -euo pipefail
+	echo "========================================================================"
+	echo " TRACKER EM REDE (porta $(TRACKER_PORT), todas as interfaces)"
+	echo "========================================================================"
+	echo "    IPs desta máquina: $$(hostname -I 2>/dev/null || echo '?')"
+	echo "    Nas outras máquinas use:  make rede-get TRACKER_IP=<um dos IPs acima>"
+	if grep -qi microsoft /proc/version 2>/dev/null && hostname -I 2>/dev/null | grep -q '^172\.'; then
+		echo "    AVISO: WSL2 em modo NAT (IP 172.x). Outras máquinas não alcançam este tracker:"
+		echo "           ative networkingMode=mirrored no %UserProfile%\.wslconfig e libere a porta no firewall."
+	fi
+	echo "    Firewall ativo? sudo ufw allow $(TRACKER_PORT)/tcp && sudo ufw allow $(SEED_PORT)/tcp && sudo ufw allow $(PEER_PORT)/tcp"
+	echo "    Ctrl+C encerra."
+	"$(BIN)" tracker -listen "0.0.0.0:$(TRACKER_PORT)"
+
+rede-seed: rede-build
+	@set -euo pipefail
+	mkdir -p "$(DEMO_DIR)"
+	expected_bytes=$$(( $(SIZE_MB) * 1024 * 1024 ))
+	if [ ! -f "$(TEST_FILE)" ] || [ "$$(wc -c < "$(TEST_FILE)")" -ne "$$expected_bytes" ]; then
+		echo "==> Gerando arquivo de teste ($(SIZE_MB) MiB)..."
+		dd if=/dev/urandom of="$(TEST_FILE)" bs=1M count="$(SIZE_MB)" status=none
+	fi
+	echo "========================================================================"
+	echo " SEMENTE EM REDE: $(TEST_FILE) ($(SIZE_MB) MiB)"
+	echo "========================================================================"
+	echo "    SHA-256 do original: $$(sha256sum "$(TEST_FILE)" | awk '{print $$1}')"
+	echo "    O manifesto é publicado no tracker: as outras máquinas não precisam copiá-lo."
+	echo "    Ctrl+C encerra."
+	"$(BIN)" seed -id "seed-$$(hostname)" -file "$(TEST_FILE)" -listen ":$(SEED_PORT)" \
+		-tracker "http://$(or $(TRACKER_IP),127.0.0.1):$(TRACKER_PORT)" -up-limit "$(REDE_UP)"
+
+rede-get: rede-build
+	@set -euo pipefail
+	if [ -z "$(TRACKER_IP)" ]; then
+		echo "ERRO: informe o IP da máquina do tracker, por exemplo: make rede-get TRACKER_IP=192.168.0.10"
+		exit 1
+	fi
+	url="http://$(TRACKER_IP):$(TRACKER_PORT)"
+	echo "==> Testando o tracker em $$url ..."
+	if ! curl -sf --max-time 5 "$$url/swarms" >/dev/null; then
+		echo "ERRO: o tracker não respondeu em $$url."
+		echo "      Confira: o IP está certo? 'make rede-tracker' está rodando lá? ping $(TRACKER_IP) responde?"
+		echo "      Firewall da máquina do tracker liberando a porta $(TRACKER_PORT)? Se ela for WSL2, está em modo mirrored?"
+		exit 1
+	fi
+	mkdir -p "$(REDE_DIR)"
+	rm -f "$(REDE_DIR)/copia.bin" "$(REDE_DIR)/resultado.json"
+	echo "==> Baixando (o manifesto vem do tracker)..."
+	# id único mesmo que os PCs do laboratório tenham o mesmo nome
+	id="$(PEER_ID)"; [ -n "$$id" ] || id="peer-$$(hostname)-$$RANDOM"
+	"$(BIN)" get -id "$$id" -tracker "$$url" -listen ":$(PEER_PORT)" \
+		-out "$(REDE_DIR)/copia.bin" -result "$(REDE_DIR)/resultado.json"
+	echo ""
+	echo "    SHA-256 da cópia: $$(sha256sum "$(REDE_DIR)/copia.bin" | awk '{print $$1}')"
+	echo "    (compare com o 'SHA-256 do original' que o make rede-seed mostrou na outra máquina)"
+	if command -v python3 >/dev/null 2>&1; then
+		sed 's/^|//' <<-'PYEOF' | python3 - "$(REDE_DIR)/resultado.json"
+		|import json, sys
+		|r = json.load(open(sys.argv[1], encoding="utf-8"))
+		|print(f"    Tempo: {r['seconds']:.2f} s | origem dos bytes:")
+		|for k, v in sorted(r["bytes_from"].items()):
+		|    print(f"      {k:<24} {v/1e6:8.2f} MB")
+		PYEOF
+	fi
 
 swarms:
 	@set -euo pipefail

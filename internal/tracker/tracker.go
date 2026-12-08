@@ -2,17 +2,25 @@ package tracker
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
+	"sort"
 	"sync"
 	"time"
+
+	"minitorrent/internal/manifest"
 )
 
-const maxAnnounceBodyBytes = 64 << 10 // 64 KiB
+const (
+	maxAnnounceBodyBytes = 64 << 10 // 64 KiB
+	maxManifestBytes     = 32 << 20 // 32 MiB: um arquivo de 1 GB tem cerca de 270 KB de manifesto
+)
 
 // PeerInfo representa um peer anunciado no enxame de um infohash.
 type PeerInfo struct {
@@ -38,6 +46,7 @@ type AnnounceResponse struct {
 	Interval   time.Duration `json:"interval"`
 	IntervalMs int64         `json:"interval_ms"`
 	Peers      []PeerInfo    `json:"peers"`
+	Swarms     int           `json:"swarms"` // enxames ativos no tracker (ajuda a perceber manifesto trocado)
 }
 
 // Server mantém os enxames ativos em memória e expõe endpoints HTTP.
@@ -45,8 +54,9 @@ type Server struct {
 	interval time.Duration
 	ttl      time.Duration
 
-	mu     sync.Mutex
-	swarms map[string]map[string]PeerInfo // infohash -> peerID -> PeerInfo
+	mu        sync.Mutex
+	swarms    map[string]map[string]PeerInfo // infohash -> peerID -> PeerInfo
+	manifests map[string]*manifest.Manifest  // infohash -> manifesto publicado pela semente
 }
 
 // NewServer cria um tracker com intervalo de heartbeat e TTL de expiração.
@@ -58,9 +68,10 @@ func NewServer(interval, ttl time.Duration) *Server {
 		ttl = 3 * interval
 	}
 	return &Server{
-		interval: interval,
-		ttl:      ttl,
-		swarms:   make(map[string]map[string]PeerInfo),
+		interval:  interval,
+		ttl:       ttl,
+		swarms:    make(map[string]map[string]PeerInfo),
+		manifests: make(map[string]*manifest.Manifest),
 	}
 }
 
@@ -79,10 +90,11 @@ func (s *Server) pruneExpiredLocked(now time.Time) {
 	}
 }
 
-// Announce atualiza o estado de um peer e retorna os peers ativos do enxame.
-func (s *Server) Announce(req AnnounceRequest) ([]PeerInfo, error) {
+// Announce atualiza o estado de um peer e retorna os peers ativos do enxame
+// e quantos enxames o tracker conhece.
+func (s *Server) Announce(req AnnounceRequest) ([]PeerInfo, int, error) {
 	if req.InfoHash == "" || req.ID == "" {
-		return nil, errors.New("infohash e id são obrigatórios")
+		return nil, 0, errors.New("infohash e id são obrigatórios")
 	}
 
 	now := time.Now()
@@ -94,24 +106,36 @@ func (s *Server) Announce(req AnnounceRequest) ([]PeerInfo, error) {
 	peers, ok := s.swarms[req.InfoHash]
 	if !ok {
 		if req.Event == "stopped" {
-			return []PeerInfo{}, nil
+			return []PeerInfo{}, len(s.swarms), nil
 		}
 		peers = make(map[string]PeerInfo)
 		s.swarms[req.InfoHash] = peers
 	}
 
 	if req.Event == "stopped" {
+		if _, ok := peers[req.ID]; ok {
+			log.Printf("peer %s saiu do enxame %s", req.ID, short(req.InfoHash))
+		}
 		delete(peers, req.ID)
 		if len(peers) == 0 {
 			delete(s.swarms, req.InfoHash)
 		}
-		return []PeerInfo{}, nil
+		return []PeerInfo{}, len(s.swarms), nil
 	}
 
 	if req.Addr == "" {
-		return nil, errors.New("addr é obrigatório no anúncio")
+		return nil, 0, errors.New("addr é obrigatório no anúncio")
 	}
 
+	old, ok := peers[req.ID]
+	if ok && old.Addr != req.Addr {
+		// Dois nós com o mesmo id se confundiriam: cada um acharia que o outro
+		// é ele mesmo, e a semente recusaria o segundo como "já conectado".
+		return nil, 0, fmt.Errorf("id %q já está em uso por %s; escolha outro -id", req.ID, old.Addr)
+	}
+	if !ok {
+		log.Printf("peer %s em %s no enxame %s", req.ID, req.Addr, short(req.InfoHash))
+	}
 	peers[req.ID] = PeerInfo{
 		ID:       req.ID,
 		Addr:     req.Addr,
@@ -124,7 +148,49 @@ func (s *Server) Announce(req AnnounceRequest) ([]PeerInfo, error) {
 	for _, p := range peers {
 		out = append(out, p)
 	}
-	return out, nil
+	return out, len(s.swarms), nil
+}
+
+// PublishManifest guarda o manifesto que a semente publica, para que quem vai
+// baixar não precise copiar o arquivo .json de uma máquina para outra.
+func (s *Server) PublishManifest(m *manifest.Manifest) string {
+	ihRaw := m.InfoHash()
+	ih := hex.EncodeToString(ihRaw[:])
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.manifests[ih]; !ok {
+		log.Printf("manifesto de %s publicado: enxame %s (%d blocos)", m.Name, short(ih), m.NumPieces())
+	}
+	s.manifests[ih] = m
+	return ih
+}
+
+// Manifest devolve o manifesto de um infohash. Com infohash vazio, devolve o
+// único manifesto publicado (o caso comum: um arquivo sendo distribuído).
+func (s *Server) Manifest(infohash string) (*manifest.Manifest, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if infohash != "" {
+		m, ok := s.manifests[infohash]
+		if !ok {
+			return nil, fmt.Errorf("nenhum manifesto publicado com infohash %s", infohash)
+		}
+		return m, nil
+	}
+	if len(s.manifests) == 0 {
+		return nil, errors.New("nenhum manifesto publicado ainda (a semente já está rodando?)")
+	}
+	ihs := make([]string, 0, len(s.manifests))
+	var only *manifest.Manifest
+	for ih, m := range s.manifests {
+		ihs = append(ihs, ih+" ("+m.Name+")")
+		only = m
+	}
+	if len(ihs) == 1 {
+		return only, nil
+	}
+	sort.Strings(ihs)
+	return nil, fmt.Errorf("há %d manifestos publicados; escolha um com -infohash: %v", len(ihs), ihs)
 }
 
 // SwarmsSnapshot devolve uma cópia segura dos enxames ativos para inspeção.
@@ -172,18 +238,115 @@ func (s *Server) handleAnnounce(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	peers, err := s.Announce(req)
+	req.Addr = reachableAddr(req.Addr, r.RemoteAddr)
+	peers, swarms, err := s.Announce(req)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	peers = rewriteLocalPeers(peers, r)
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(AnnounceResponse{
 		Interval:   s.interval,
 		IntervalMs: s.interval.Milliseconds(),
 		Peers:      peers,
+		Swarms:     swarms,
 	})
+}
+
+// reachableAddr troca um ip de loopback ou não especificado (127.0.0.1,
+// 0.0.0.0, "") pelo ip de onde o anúncio chegou. Um peer de outra máquina que
+// anunciasse 127.0.0.1 seria inalcançável: os outros tentariam conectar em si
+// mesmos. Anúncios feitos da própria máquina do tracker ficam como estão.
+func reachableAddr(addr, remote string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	rhost, _, err := net.SplitHostPort(remote)
+	if err != nil {
+		return addr
+	}
+	rip := net.ParseIP(rhost)
+	if rip == nil || rip.IsLoopback() {
+		return addr
+	}
+	ip := net.ParseIP(host)
+	if host == "" || (ip != nil && (ip.IsLoopback() || ip.IsUnspecified())) {
+		return net.JoinHostPort(rhost, port)
+	}
+	return addr
+}
+
+// rewriteLocalPeers: peers que se registraram da própria máquina do tracker com
+// 127.0.0.1 (por exemplo, a semente rodando ao lado dele) são devolvidos a quem
+// pergunta de outra máquina com o ip do tracker visto por ela.
+func rewriteLocalPeers(peers []PeerInfo, r *http.Request) []PeerInfo {
+	rhost, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return peers
+	}
+	if ip := net.ParseIP(rhost); ip == nil || ip.IsLoopback() {
+		return peers
+	}
+	local, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
+	if !ok {
+		return peers
+	}
+	lhost, _, err := net.SplitHostPort(local.String())
+	if err != nil {
+		return peers
+	}
+	for i, p := range peers {
+		host, port, err := net.SplitHostPort(p.Addr)
+		if err != nil {
+			continue
+		}
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			peers[i].Addr = net.JoinHostPort(lhost, port)
+		}
+	}
+	return peers
+}
+
+// handleManifest: POST publica um manifesto (a semente faz isso sozinha);
+// GET /manifest?infohash=... devolve o manifesto, e sem infohash devolve o
+// único publicado.
+func (s *Server) handleManifest(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodPost:
+		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxManifestBytes))
+		if err != nil {
+			http.Error(w, "manifesto grande demais ou corpo inválido", http.StatusBadRequest)
+			return
+		}
+		m, err := manifest.Parse(data)
+		if err != nil {
+			http.Error(w, "manifesto inválido: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		ih := s.PublishManifest(m)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"infohash": ih})
+	case http.MethodGet:
+		m, err := s.Manifest(r.URL.Query().Get("infohash"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(m.Canonical())
+	default:
+		http.Error(w, "método não permitido", http.StatusMethodNotAllowed)
+	}
+}
+
+func short(ih string) string {
+	if len(ih) > 12 {
+		return ih[:12]
+	}
+	return ih
 }
 
 func (s *Server) handleSwarms(w http.ResponseWriter, r *http.Request) {
@@ -191,8 +354,12 @@ func (s *Server) handleSwarms(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "método não permitido", http.StatusMethodNotAllowed)
 		return
 	}
+	snap := s.SwarmsSnapshot()
+	for ih, peers := range snap {
+		snap[ih] = rewriteLocalPeers(peers, r)
+	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(s.SwarmsSnapshot())
+	_ = json.NewEncoder(w).Encode(snap)
 }
 
 // Run inicia o servidor HTTP em `addr` e encerra suavemente quando `ctx` é cancelado.
@@ -200,6 +367,7 @@ func (s *Server) Run(ctx context.Context, addr string) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/announce", s.handleAnnounce)
 	mux.HandleFunc("/swarms", s.handleSwarms)
+	mux.HandleFunc("/manifest", s.handleManifest)
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {

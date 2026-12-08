@@ -92,6 +92,31 @@ make swarms                                       # Consulta os enxames ativos n
 make clean                                        # Remove o binário compilado e a pasta demo_out/
 ```
 
+### Teste em várias máquinas (rede do laboratório)
+
+Cada máquina clona o repositório; só precisa de Go, `make` e `curl`. Nenhum arquivo é copiado entre as máquinas: a semente publica o manifesto no tracker, e quem vai baixar o recebe de lá.
+
+**Máquina A** (tracker e semente), em dois terminais:
+
+```bash
+make rede-tracker            # mostra os IPs desta máquina
+make rede-seed SIZE_MB=256   # gera o arquivo de teste e mostra o SHA-256 do original
+```
+
+**Cada uma das outras máquinas:**
+
+```bash
+make rede-get TRACKER_IP=<IP da máquina A>
+```
+
+O `rede-get` testa se o tracker responde, baixa o manifesto, baixa o arquivo (da semente e dos outros peers) e mostra o SHA-256 da cópia e de quem veio cada byte. Com duas ou mais máquinas baixando ao mesmo tempo, elas trocam blocos entre si; para isso ficar visível, limite o upload da semente com `make rede-seed REDE_UP=4194304` (4 MiB/s).
+
+- Portas usadas: 8000 (tracker), 7001 (semente) e 7000 (peers), configuráveis com `TRACKER_PORT`, `SEED_PORT` e `PEER_PORT`. Com firewall ativo: `sudo ufw allow 8000/tcp && sudo ufw allow 7001/tcp && sudo ufw allow 7000/tcp`.
+- Cada peer recebe um id único (`peer-<nome da máquina>-<número>`), mesmo que os PCs tenham o mesmo nome; `PEER_ID=...` escolhe outro.
+- Sem o Makefile: `./minitorrent get -tracker http://<IP de A>:8000 -out copia.bin` (sem `-manifest`, ele vem do tracker). Os nós escutam em todas as interfaces e anunciam sozinhos o IP certo.
+- Se a máquina A for Windows com **WSL2**, as outras máquinas só a alcançam com `networkingMode=mirrored` no arquivo `%UserProfile%\.wslconfig` e as portas liberadas no firewall do Windows.
+- Se um peer ficar com 0 vizinhos, ele mostra um aviso quando está num enxame diferente do da semente (manifesto trocado). `make swarms TRACKER_ADDR=<IP de A>:8000` lista os enxames e os endereços anunciados.
+
 ## Funcionalidades Implementadas
 
 - **Gerador e validador de manifesto (`internal/manifest`):** divisão de arquivos em blocos configuráveis (padrão de 256 KiB, limitado ao máximo do protocolo), cálculo de SHA-256 por bloco, validação de coerência na leitura e cálculo do `InfoHash`.

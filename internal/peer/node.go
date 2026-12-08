@@ -17,6 +17,7 @@ import (
 	"math/rand"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -97,6 +98,8 @@ type Node struct {
 	done       chan struct{} // fechado quando o arquivo está completo
 	finishOnce sync.Once
 	leaveOnce  sync.Once
+
+	warnedAlone bool // só usado pela announceLoop
 }
 
 // New prepara um nó: abre o arquivo (a semente confere se ele bate com o
@@ -200,9 +203,15 @@ func (n *Node) Run(ctx context.Context) error {
 	if n.cfg.AdvertiseAddr != "" {
 		n.advertiseAddr = n.cfg.AdvertiseAddr
 	}
-	if host, _, splitErr := net.SplitHostPort(n.advertiseAddr); splitErr == nil {
-		if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
-			n.logf("AVISO: anunciando endereço wildcard %s ao tracker; peers em outros hosts não conseguirão conectar (use -listen <ip>:<porta> ou -advertise <ip>:<porta>)", n.advertiseAddr)
+	// Escutando em todas as interfaces (":0", o padrão), o endereço a anunciar
+	// é o ip desta máquina na rede por onde se chega ao tracker.
+	if host, port, splitErr := net.SplitHostPort(n.advertiseAddr); splitErr == nil {
+		if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+			if local, err := localIPFor(n.cfg.TrackerURL); err == nil {
+				n.advertiseAddr = net.JoinHostPort(local, port)
+			} else {
+				n.logf("AVISO: não descobri o ip desta máquina (%v); use -advertise <ip>:<porta>", err)
+			}
 		}
 	}
 
@@ -214,8 +223,9 @@ func (n *Node) Run(ctx context.Context) error {
 	if n.cfg.Seed {
 		role = "semente"
 	}
-	n.logf("%s ouvindo em %s (anunciando %s) | modo %s | política %s | %s: %d/%d blocos de %d KiB",
-		role, n.listenAddr, n.advertiseAddr, n.cfg.Mode, n.picker.Policy.String(), n.m.Name, have, total, n.m.PieceSize>>10)
+	n.logf("%s ouvindo em %s (anunciando %s) | modo %s | política %s | %s: %d/%d blocos de %d KiB | enxame %s",
+		role, n.listenAddr, n.advertiseAddr, n.cfg.Mode, n.picker.Policy.String(), n.m.Name, have, total, n.m.PieceSize>>10,
+		n.infoHash[:12])
 
 	n.wg.Add(4)
 	go n.acceptLoop(ln)
@@ -267,7 +277,16 @@ func (n *Node) shares() bool {
 func (n *Node) announceLoop() {
 	defer n.wg.Done()
 	interval := 2 * time.Second
+	published := !n.cfg.Seed // só a semente publica o manifesto
 	for {
+		if !published {
+			if err := n.publishManifest(); err == nil {
+				published = true
+				n.logf("manifesto publicado no tracker: quem for baixar pode rodar o get sem -manifest")
+			} else if n.ctx.Err() == nil {
+				n.logf("não consegui publicar o manifesto no tracker: %v", err)
+			}
+		}
 		resp, err := n.announce("")
 		if n.ctx.Err() != nil {
 			return
@@ -278,6 +297,7 @@ func (n *Node) announceLoop() {
 			if resp.Interval > 0 {
 				interval = resp.Interval
 			}
+			n.warnIfAlone(resp)
 			n.connectTo(resp.Peers)
 		}
 		select {
@@ -327,6 +347,60 @@ func (n *Node) announce(event string) (*tracker.AnnounceResponse, error) {
 		return nil, fmt.Errorf("resposta do tracker inválida: %w", err)
 	}
 	return &out, nil
+}
+
+// publishManifest envia o manifesto ao tracker (POST /manifest), para quem vai
+// baixar não precisar copiar o arquivo .json entre as máquinas.
+func (n *Node) publishManifest() error {
+	u := strings.TrimRight(n.cfg.TrackerURL, "/") + "/manifest"
+	req, err := http.NewRequestWithContext(n.ctx, http.MethodPost, u, bytes.NewReader(n.m.Canonical()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := trackerClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		return fmt.Errorf("tracker respondeu %s: %s", resp.Status, bytes.TrimSpace(msg))
+	}
+	return nil
+}
+
+// warnIfAlone avisa quando o nó está sozinho no seu enxame, mas o tracker
+// conhece outros: quase sempre é um manifesto diferente do da semente.
+func (n *Node) warnIfAlone(resp *tracker.AnnounceResponse) {
+	if n.cfg.Seed {
+		return // a semente é quem define o enxame; estar sozinha só quer dizer que ninguém chegou
+	}
+	alone := len(resp.Peers) <= 1 // a lista inclui o próprio nó
+	if alone && resp.Swarms > 1 && !n.warnedAlone {
+		n.logf("AVISO: você está sozinho no enxame %s, mas o tracker tem %d enxames. O seu manifesto é "+
+			"diferente do da semente: rode o get sem -manifest para baixá-lo do tracker.", n.infoHash[:12], resp.Swarms)
+	}
+	n.warnedAlone = alone && resp.Swarms > 1
+}
+
+// localIPFor descobre o ip desta máquina na interface usada para chegar ao
+// tracker. Um "connect" UDP não envia nenhum pacote: só pede a rota ao sistema.
+func localIPFor(trackerURL string) (string, error) {
+	u, err := url.Parse(trackerURL)
+	if err != nil {
+		return "", err
+	}
+	port := u.Port()
+	if port == "" {
+		port = "80"
+	}
+	c, err := net.Dial("udp", net.JoinHostPort(u.Hostname(), port))
+	if err != nil {
+		return "", err
+	}
+	defer c.Close()
+	return c.LocalAddr().(*net.UDPAddr).IP.String(), nil
 }
 
 // connectTo abre conexão com os peers da lista que ainda não são vizinhos.

@@ -70,24 +70,34 @@ func Load(path string) (*Manifest, error) {
 	if err != nil {
 		return nil, err
 	}
-	var m Manifest
-	if err := json.Unmarshal(data, &m); err != nil {
+	m, err := Parse(data)
+	if err != nil {
 		return nil, fmt.Errorf("manifesto %s: %w", path, err)
 	}
+	return m, nil
+}
+
+// Parse decodifica um manifesto em JSON (lido de arquivo ou recebido do
+// tracker) e confere se ele é coerente.
+func Parse(data []byte) (*Manifest, error) {
+	var m Manifest
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil, err
+	}
 	if m.Size <= 0 || m.PieceSize <= 0 {
-		return nil, fmt.Errorf("manifesto %s inválido: size=%d, piece_size=%d", path, m.Size, m.PieceSize)
+		return nil, fmt.Errorf("inválido: size=%d, piece_size=%d", m.Size, m.PieceSize)
 	}
 	if m.PieceSize > wire.MaxPieceSize {
-		return nil, fmt.Errorf("manifesto %s: tamanho do bloco (%d bytes) excede o máximo suportado pelo protocolo (%d bytes)",
-			path, m.PieceSize, wire.MaxPieceSize)
+		return nil, fmt.Errorf("tamanho do bloco (%d bytes) excede o máximo suportado pelo protocolo (%d bytes)",
+			m.PieceSize, wire.MaxPieceSize)
 	}
 	if int64(len(m.Pieces)) != (m.Size+m.PieceSize-1)/m.PieceSize {
-		return nil, fmt.Errorf("manifesto %s incoerente: %d hashes para %d bytes", path, len(m.Pieces), m.Size)
+		return nil, fmt.Errorf("incoerente: %d hashes para %d bytes", len(m.Pieces), m.Size)
 	}
 	for i, h := range m.Pieces {
 		raw, err := hex.DecodeString(h)
 		if err != nil || len(raw) != sha256.Size {
-			return nil, fmt.Errorf("manifesto %s: hash SHA-256 inválido no bloco %d", path, i)
+			return nil, fmt.Errorf("hash SHA-256 inválido no bloco %d", i)
 		}
 	}
 	return &m, nil
@@ -131,6 +141,12 @@ func (m *Manifest) Verify(i int, data []byte) bool {
 // InfoHash identifica o arquivo na rede: é o SHA-256 do manifesto em JSON.
 // Dois peers só conversam se tiverem o mesmo InfoHash.
 func (m *Manifest) InfoHash() [32]byte {
+	return sha256.Sum256(m.Canonical())
+}
+
+// Canonical devolve o manifesto em JSON compacto: é exatamente o conteúdo
+// usado no InfoHash e o que a semente publica no tracker.
+func (m *Manifest) Canonical() []byte {
 	data, _ := json.Marshal(m) // não falha: o manifesto só tem strings e números
-	return sha256.Sum256(data)
+	return data
 }
